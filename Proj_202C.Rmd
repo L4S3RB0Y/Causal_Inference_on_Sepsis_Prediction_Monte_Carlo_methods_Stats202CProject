@@ -1,0 +1,929 @@
+---
+title: "Project_202C"
+author: "Eduard Bueno"
+date: "2026-05-25"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Library Used
+
+```{r}
+Sys.setenv(RICU_DATA_PATH = "D:/Downloads/mimic_data/physionet.org/files/mimiciv")
+library(dplyr)
+library(tidyr)
+library(ricu)
+import_src("miiv")
+```
+
+```{r}
+# Load the core tables directly
+ce <- load_id("chartevents", src = "miiv")
+ie <- load_id("inputevents", src = "miiv")
+stays <- load_id("icustays", src = "miiv")
+pts <- load_id("patients", src = "miiv")
+d_items <- load_id("d_items", src = "miiv")
+le <- load_id("labevents", src = "miiv")
+adm <- load_id("admissions", src = "miiv")
+```
+
+```{r}
+# Search for any label containing our keywords
+map_dictionary <- d_items %>%
+  filter(
+    grepl("blood pressure mean", label, ignore.case = TRUE) | 
+    grepl("bp mean", label, ignore.case = TRUE)
+  ) %>%
+  select(itemid, label)
+
+print(map_dictionary)
+```
+
+```{r}
+
+map_ids <- c(220052, 220181, 224322, 225312)
+
+shock_onset <- ce %>%
+  filter(itemid %in% map_ids) %>%
+  filter(valuenum > 30 & valuenum < 65) %>% #making sure no unrealistic bad artifacts
+  group_by(stay_id) %>%
+  arrange(charttime) %>%
+  slice_head(n = 1) %>%
+  select(stay_id, t_zero = charttime, initial_map = valuenum) %>%
+  ungroup()
+
+print(paste("Identified", nrow(shock_onset), "patients with documented hypotension."))
+```
+
+# Code confirming the vaso IDs
+
+```{r}
+# --- Check 1: Verify the specific IDs ---
+print("Checking the provided vaso_ids...")
+vaso_check <- d_items %>%
+  filter(itemid %in% c(221906, 221289, 222315, 221749, 221662)) %>%
+  select(itemid, label)
+
+print(vaso_check)
+
+# --- Check 2: Search by drug name for completeness ---
+print("Searching for any other variations of these vasopressors...")
+vaso_search <- d_items %>%
+  filter(
+    grepl("norepinephrine|epinephrine|vasopressin|phenylephrine|dopamine", 
+          label, ignore.case = TRUE)
+  ) %>%
+  select(itemid, label)
+
+print(vaso_search)
+
+d_items %>% 
+  filter(grepl("Angiotensin|Giapreza", label, ignore.case = TRUE)) %>% 
+  select(itemid, label)
+```
+
+# --- Step 3: Define Treatment A (Early Vasopressors) ---
+
+```{r}
+print("Calculating Early Vasopressor use...")
+
+# Norepinephrine, Epinephrine, Vasopressin, Phenylephrine, Dopamine
+# Consolidated list: Core IDs + Infusion Variants - Intubation Bolus
+vaso_ids <- c(
+  221906, 221289, 222315, 221749, 221662, # Core 5
+  229617, 229630, 229631, 229632, 229709, 229764          # Valid variants
+  # Add the Angiotensin II ID here 
+)
+
+treatment_data <- ie %>%
+  filter(itemid %in% vaso_ids) %>%
+  inner_join(shock_onset, by = "stay_id") %>%
+  mutate(
+    hours_from_shock = as.numeric(starttime, units = "hours") - 
+                       as.numeric(t_zero, units = "hours")
+  ) %>%# Filter to pressors started within 6 hours AFTER the shock onset
+  filter(hours_from_shock >= -1 & hours_from_shock <= 6) %>%
+  group_by(stay_id) %>%
+  summarize(early_vasopressor = 1) %>%
+  ungroup()
+
+print(paste("Found", nrow(treatment_data), "patients who received early vasopressors."))
+```
+
+# --- Step 4: Define Outcome Y (28-Day Mortality) ---
+
+```{r}
+print("Calculating 28-Day Mortality...")
+
+outcome_data <- pts %>%
+  inner_join(shock_onset, by = "stay_id") %>%
+  # 2. ENFORCE EXCLUSION: Must survive > 24 hours in ICU
+  # (Join icustays to get the 'los' column. In MIMIC-IV, los is usually in fractional days)
+  inner_join(stays %>% select(stay_id, los), by = "stay_id") %>%
+  filter(los >= 1.0) %>%
+  mutate(
+    # Subtract t_zero from dod. 
+    # If dod is in days, multiply by 24 to get hours, or vice versa.
+    hours_to_death = as.numeric(dod) - as.numeric(t_zero),
+    
+    # 28 days = 672 hours
+    mortality_28d = if_else(!is.na(dod) & hours_to_death <= 672, 1, 0)
+  ) %>%
+  select(stay_id, t_zero, initial_map, mortality_28d, anchor_age, gender)
+
+print(paste("Outcome data calculated for", nrow(outcome_data), "patients."))
+```
+
+# --- Step 5: The Final Merge & EDA Table ---
+
+```{r}
+# Final analytic dataset construction
+analytic_cohort <- outcome_data %>%
+  left_join(treatment_data, by = "stay_id") %>%
+  mutate(
+    # Set to 0 (Not Early) if not in the treatment_data table
+    early_vasopressor = replace_na(early_vasopressor, 0)
+  )
+
+eda_results <- analytic_cohort %>%
+  group_by(early_vasopressor) %>%
+  summarize(
+    n = n(),
+    mort_rate = round(mean(mortality_28d, na.rm = TRUE) * 100, 2),
+    avg_age = round(mean(anchor_age, na.rm = TRUE), 1)
+  )
+
+print("--- INITIAL EDA SUMMARY ---")
+print(eda_results)
+```
+
+It seems like Early Vasopressor use is associated with higher mortality. This is confounded on:
+
+-   Sickest First: Doctors may not give vasopressors to every patient with a MAP\<65. They give them to the patients who are not responding to fluids or who look the most "shocky"
+
+-   Age: The early vasopressor group is slightly older then the non early group. Could suggest early group has a higher risk.
+
+# Initial Check of of X to Y while taking account of V(Lactate values)
+
+```{r}
+print("Extracting Baseline Lactate (V)...")
+
+# Item ID 225668 is the standard Lactate ID 
+baseline_lactate <- ce %>%
+  filter(itemid == 225668) %>%
+  bind_rows(le %>% filter(itemid == 50813)) %>%
+  inner_join(shock_onset, by = "stay_id") %>%
+  mutate(time_diff = as.numeric(charttime - t_zero, units = "hours")) %>%
+  filter(time_diff >= -6 & time_diff <= 0) %>% 
+  group_by(stay_id) %>%
+  summarize(v_lactate = max(valuenum, na.rm = TRUE)) %>%
+  ungroup()
+
+analytic_cohort_v2 <- analytic_cohort %>%
+  left_join(baseline_lactate, by = "stay_id") 
+
+```
+
+```{r}
+colnames(shock_onset)
+```
+
+```{r}
+baseline_lactate %>% 
+  mutate(
+    clinical_category = case_when(
+      v_lactate < 2.0  ~ "Normal",
+      v_lactate >= 2.0 & v_lactate < 4.0  ~ "Mildly Elevated",
+      v_lactate >= 4.0 & v_lactate < 10.0 ~ "Elevated / Critical",
+      v_lactate >= 10.0 ~ "Severe / Life-Threatening",
+      TRUE ~ "Unknown/NA" # Handles missing values
+  )) %>% 
+  group_by(clinical_category) %>% 
+  summarise(
+    count = n(),
+    percentage = (n() / nrow(baseline_lactate)) * 100
+  ) %>% 
+  arrange(factor(clinical_category, levels = c("Normal", "Mildly Elevated",
+                                               "Elevated / Critical",
+                                               "Severe / Life-Threatening",
+                                               "Unknown/NA")))
+
+```
+
+```{r}
+analytic_cohort_v2 %>%
+  mutate(lactate_group = ifelse(v_lactate > 4, "High (Severe Shock)", "Low/Normal")) %>%
+  group_by(lactate_group, early_vasopressor) %>%
+  summarize(
+    n = n(),
+    mort_rate = round(mean(mortality_28d, na.rm = TRUE) * 100, 2),
+    .groups = "drop"
+  )
+```
+
+Initial check shows that on both high and low lactate levels, mortality rate is still higher in the early_vaso groups
+
+# Adding other Confounders Z
+
+```{r}
+print("Extracting additional Confounders (Z)...")
+
+baseline_vitals <- ce %>%
+  filter(itemid %in% c(220045, 220210)) %>%
+  inner_join(shock_onset, by = "stay_id") %>%
+  mutate(time_diff = as.numeric(charttime - t_zero, units = "hours")) %>%
+  filter(time_diff >= -6 & time_diff <= 0) %>% 
+  group_by(stay_id, itemid) %>%
+  summarize(val = max(valuenum, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = itemid, names_prefix = "z_", values_from = val) %>%
+  rename(z_hr = z_220045, z_rr = z_220210)
+
+final_dataset <- analytic_cohort_v2 %>%
+  left_join(baseline_vitals, by = "stay_id") %>%
+  mutate(across(starts_with("z_"), ~replace_na(., median(., na.rm = TRUE))))
+```
+
+Query above was able to add
+
+stay_id, X, Y, t_zero, initial_map, z_hr, z_rr, v_lactate, anchor_age, gender
+
+Need to add SOFA(Sequential Organ Failure Assessment) score or proxies
+
+# Adding creatinine and GCS scores
+
+```{r}
+print("Extracting TRUE Total GCS and Creatinine...")
+
+gcs_data <- ce %>%
+  filter(itemid %in% c(220739, 223900, 223901)) %>%
+  inner_join(shock_onset, by = "stay_id") %>%
+  mutate(time_diff = as.numeric(charttime - t_zero, units = "hours")) %>%
+  filter(time_diff >= -12 & time_diff <= 0) %>%
+  
+
+  group_by(stay_id, charttime) %>%
+  summarize(current_gcs = sum(valuenum, na.rm = TRUE), .groups = "drop") %>%
+  filter(current_gcs >= 3) %>%
+  arrange(stay_id, charttime) %>%
+  group_by(stay_id) %>%
+  summarize(z_gcs = last(current_gcs), .groups = "drop")
+
+creat_data <- le %>%
+  filter(itemid == 50912) %>%
+  bind_rows(ce %>% filter(itemid == 220615)) %>%
+  inner_join(shock_onset, by = "stay_id") %>%
+  mutate(time_diff = as.numeric(charttime - t_zero, units = "hours")) %>%
+  filter(time_diff >= -12 & time_diff <= 0) %>% 
+  group_by(stay_id) %>%
+  summarize(
+    z_creatinine = if(all(is.na(valuenum))) NA_real_ else max(valuenum, na.rm = TRUE), 
+    .groups = "drop"
+  )
+
+organ_markers <- full_join(gcs_data, creat_data, by = "stay_id")
+
+final_dataset <- final_dataset %>% 
+  left_join(organ_markers, by = "stay_id") %>%
+  mutate(
+    z_creatinine = replace_na(z_creatinine, median(z_creatinine, na.rm = TRUE)),
+    z_gcs = replace_na(z_gcs, 15)
+  )
+
+print("Cleaned Summary:")
+summary(final_dataset %>% select(z_creatinine, z_gcs))
+```
+
+Imputation done for GCS, 15 means the patient is awake and talking
+
+999999 for creatinite is weird. Need to do some data cleaning.
+
+```{r}
+final_dataset <- final_dataset %>%
+  mutate(
+    # Convert biologically impossible Creatinine (> 30) to NA
+    # so the median imputation can safely catch and replace it.
+    z_creatinine = if_else(z_creatinine > 30, NA_real_, z_creatinine),
+    z_creatinine = replace_na(z_creatinine, median(z_creatinine, na.rm = TRUE)),
+    
+    z_gcs = if_else(z_gcs > 15, 15, z_gcs),
+    z_gcs = replace_na(z_gcs, 15)
+  )
+
+print("Final Cleaned Summary:")
+summary(final_dataset %>% select(z_creatinine, z_gcs))
+```
+
+Reasons for imputations
+
+-   Creatinine to 1.2: If a value is 999,999 or 0.00001, it is almost certainly a data entry error or a "null" placeholder
+
+-   Why is GCS \< 3 or \> 15 set to 15
+
+    -   If GCS \> 15: This is physically impossible. It’s likely a typo (e.g., someone hit "155" instead of "15"). We reset it to the maximum (15).
+    -   If GCS \< 3: This is also physically impossible. Even a person who is brain dead or in a deep coma is assigned a 3 (1 point for Eyes, 1 for Verbal, 1 for Motor).
+    -   Impossible to get smaller than 3
+
+## Adding Fluids
+
+```{r}
+print("Extracting Pre-Shock Fluid Volume...")
+
+fluid_ids <- c(225158, 225828, 225823, 225825, 225159, 225161)
+
+pre_shock_fluids <- ie %>%
+  filter(itemid %in% fluid_ids) %>%
+  inner_join(shock_onset, by = "stay_id") %>%
+  mutate(
+
+    time_diff = as.numeric(starttime - t_zero, units = "hours")) %>%
+  filter(time_diff >= -24 & time_diff <= 0) %>%
+  group_by(stay_id) %>%
+  summarize(z_total_fluids = sum(amount, na.rm = TRUE), .groups = "drop")
+
+final_dataset <- final_dataset %>%
+  left_join(pre_shock_fluids, by = "stay_id")
+
+# --- Count the NAs before we fill them ---
+na_count <- sum(is.na(final_dataset$z_total_fluids))
+total_rows <- nrow(final_dataset)
+print(paste("Found", na_count, "patients with no recorded acute fluids out of", total_rows))
+print(paste("Percentage missing/zero:", round((na_count / total_rows) * 100, 2), "%"))
+
+
+```
+
+MCAR TEST for fluids
+
+```{r, error=TRUE}
+library(naniar)
+
+# Visualize where the missingness overlaps with other variables
+gg_miss_upset(final_dataset %>% select(z_total_fluids, z_gcs, z_hr, z_gcs, z_rr, z_creatinine))
+
+mcar_result <- mcar_test(final_dataset[sample(nrow(final_dataset)), 
+                         c("z_total_fluids", "initial_map",'z_hr', 'z_gcs', 'z_rr', 'z_creatinine')])
+
+print(mcar_result)
+
+fluid_check <- final_dataset %>%
+  mutate(fluid_group = if_else(z_total_fluids == 0, "Zero Fluids", "Received Fluids")) %>%
+  group_by(fluid_group) %>%
+  summarize(
+    n = n(),
+    mortality_rate = mean(mortality_28d) * 100,
+    avg_lactate = mean(v_lactate, na.rm = TRUE),
+    avg_map = mean(initial_map, na.rm = TRUE),
+    avg_age = mean(anchor_age, na.rm = TRUE)
+  )
+
+print(fluid_check)
+
+
+
+
+```
+
+MCAR rej Null
+
+Sanity Check
+
+```{r}
+print("Running Active Charting Sanity Check...")
+
+# 1. Identify the patients who had NA for fluids
+missing_fluid_patients <- final_dataset %>%
+  filter(is.na(z_total_fluids)) %>%
+  select(stay_id)
+
+# Check if those same patients had vital signs charted in the chartevents table
+# (Using the baseline_vitals dataset we built earlier)
+validation_check <- missing_fluid_patients %>%
+  left_join(baseline_vitals, by = "stay_id") %>%
+  summarize(
+    total_missing_fluid_patients = n(),
+    patients_with_active_vitals = sum(!is.na(z_hr) | !is.na(z_rr))
+  )
+
+print(validation_check)
+```
+
+This could be the reason why patients have missing fluids; it is due to them having active vitals and the doctor deemed it may not be needed.
+
+Imputation of Fluids
+
+```{r}
+# Now proceed with the imputation
+final_dataset <- final_dataset %>%
+  mutate(z_total_fluids = replace_na(z_total_fluids, 0))
+
+print("Fluids extracted and imputed!")
+```
+
+Lactate Fix
+
+```{r}
+print("Cleaning Baseline Lactate and building categories...")
+
+final_dataset <- final_dataset %>%
+  mutate(
+    v_lactate = if_else(is.infinite(v_lactate) | v_lactate > 50, NA_real_, v_lactate),
+    v_lactate_cat = case_when(
+      v_lactate < 2.0  ~ "Normal",
+      v_lactate >= 2.0 & v_lactate < 4.0  ~ "Mildly Elevated",
+      v_lactate >= 4.0 & v_lactate < 10.0 ~ "Elevated / Critical",
+      v_lactate >= 10.0 ~ "Severe / Life-Threatening",
+      TRUE ~ "Unknown/NA"
+    ),
+    v_lactate_cat = factor(v_lactate_cat, levels = c("Normal", "Mildly Elevated", "Elevated / Critical", "Severe / Life-Threatening", "Unknown/NA"))
+  )
+
+print("Lactate cleaned and categorized!")
+summary(final_dataset %>% select(v_lactate))
+```
+
+## Final data Inspection
+
+### Fixing Vitals z_hr z_rr
+
+```{r}
+print("Cleaning vital sign artifacts...")
+
+final_dataset <- final_dataset %>%
+  mutate(
+    z_hr = if_else(z_hr > 300, NA_real_, z_hr),
+    z_hr = replace_na(z_hr, median(z_hr, na.rm = TRUE)),
+    
+
+    z_rr = if_else(z_rr > 100, NA_real_, z_rr),
+    z_rr = replace_na(z_rr, median(z_rr, na.rm = TRUE))
+  )
+
+print("Vitals cleaned! Ready for Table 1.")
+summary(final_dataset %>% select(z_hr, z_rr))
+```
+
+Removing NAs
+
+```{r}
+final_dataset2<- final_dataset[!is.na(final_dataset$v_lactate),]
+
+dim(final_dataset2)
+```
+
+```{r}
+colSums(is.na(final_dataset2))
+```
+
+```{r}
+final_dataset2 <- final_dataset2 %>%
+  mutate(
+    is_male = ifelse(gender == "M", 1, 0)
+  )
+
+```
+
+## Causal Forest WAS HERE
+
+## SGMCMC try implementation
+```{r}
+library(grf)
+
+print("Preparing matrices for SGMCMC and Causal Forest...")
+
+
+X_raw <- as.matrix(final_dataset2 %>% 
+  select(v_lactate, initial_map, z_gcs, z_creatinine, z_hr, z_rr, anchor_age, z_total_fluids, is_male)) 
+Y_vector <- as.numeric(final_dataset2$mortality_28d)
+W_vector <- as.numeric(final_dataset2$early_vasopressor)
+
+
+X_scaled <- scale(X_raw)
+X_sgld <- cbind(Intercept = 1, X_scaled)
+
+
+sgld_logistic <- function(X, W, iterations = 2000, step_size = 0.005, batch_size = 256, prior_var = 10) {
+  n <- nrow(X)
+  p <- ncol(X)
+  beta <- rep(0, p)
+  beta_samples <- matrix(0, nrow = iterations, ncol = p)
+  
+  for (t in 1:iterations) {
+    # Minibatch selection
+    batch_idx <- sample(1:n, batch_size)
+    X_batch <- X[batch_idx, ]
+    W_batch <- W[batch_idx]
+    
+    # Forward pass
+    linear_pred <- X_batch %*% beta
+    preds <- 1 / (1 + exp(-linear_pred))
+    
+
+    grad_loglik <- t(X_batch) %*% (W_batch - preds) * (n / batch_size)
+    grad_prior <- -beta / prior_var
+    total_grad <- grad_loglik + grad_prior
+    
+
+    noise <- rnorm(p, mean = 0, sd = sqrt(2 * step_size))
+    beta <- beta + (step_size / 2) * total_grad + noise
+    
+    beta_samples[t, ] <- beta
+  }
+  return(beta_samples)
+}
+
+print("Running SGMCMC to generate Bayesian Propensity Scores...")
+
+beta_posterior <- sgld_logistic(X_sgld, W_vector, prior_var = 0.1, step_size = 0.001)
+beta_burned <- beta_posterior[501:nrow(beta_posterior), ]
+
+
+bayesian_logits <- X_sgld %*% colMeans(beta_burned)
+bayesian_propensity_scores <- 1 / (1 + exp(-bayesian_logits))
+
+print("Fitting the Causal Forest using Bayesian W.hat...")
+
+
+crf <- causal_forest(
+  X = X_raw, # Pass raw X to the forest for interpretable splits
+  Y = Y_vector,
+  W = W_vector,
+  W.hat = as.vector(bayesian_propensity_scores), 
+  num.trees = 2000 
+)
+
+final_dataset2$cate <- crf$predictions
+final_dataset2$bayes_ps <- as.vector(bayesian_propensity_scores)
+
+print("Causal Forest complete! Individualized treatment effects calculated.")
+```
+
+Positivity Plot
+
+```{r}
+print("Checking the Positivity Assumption (Propensity Overlap)...")
+
+ggplot(final_dataset2, aes(x = bayes_ps, fill = factor(early_vasopressor))) +
+  geom_density(alpha = 0.5, color = "black") +
+  theme_minimal() +
+  scale_fill_manual(
+    values = c("0" = "#E69F00", "1" = "#56B4E9"), 
+    name = "Early Vasopressor", 
+    labels = c("No (Control)", "Yes (Treated)")
+  ) +
+  labs(
+    title = "Covariate Overlap: Bayesian Propensity Scores",
+    subtitle = "Ensuring comparable patients exist in both treatment and control arms",
+    x = "Probability of Receiving Early Vasopressors P(W=1|X)",
+    y = "Density"
+  ) +
+  coord_cartesian(xlim = c(0, 1))
+```
+```{r}
+colnames(X_raw)
+```
+
+
+## Analyzing results
+
+### Overall ATE
+
+```{r}
+print("Calculating Overall Average Treatment Effect...")
+mean_ate <- mean(final_dataset2$cate)
+print(paste("Average change in mortality risk:", round(mean_ate * 100, 2), "%"))
+```
+
+### ETT
+
+```{r}
+print("Calculating Effect on the Treated (ETT)...")
+ett_results <- final_dataset2 %>%
+  group_by(early_vasopressor) %>%
+  summarize(ett = mean(cate), .groups = "drop")
+
+print(ett_results)
+```
+
+### GGPLOT HTE vs Lactate
+
+```{r}
+library(ggplot2)
+
+print("Preparing data for Heterogeneous Treatment Effect (HTE) Plot...")
+
+# Group by rounded lactate and calculate mean CATE and standard error
+lactate_te <- final_dataset2 %>%
+  mutate(rounded_lactate = round(v_lactate)) %>%
+  group_by(rounded_lactate) %>%
+  summarize(
+    zte = mean(cate),
+    dev = sd(cate) / sqrt(n()), # Standard error calculation from vignette
+    cnt = n(),
+    .groups = "drop"
+  )
+
+#  Generate the plot (filtering out extreme lactate bins with < 10 patients)
+hte_plot <- ggplot(lactate_te %>% filter(cnt > 10), aes(x = rounded_lactate, y = zte)) +
+  geom_point(color = "blue", size = 2) + 
+  geom_line(color = "blue", linewidth = 1) +
+  # 95% Confidence Interval Ribbon
+  geom_ribbon(aes(ymin = zte - 1.96 * dev, ymax = zte + 1.96 * dev), alpha = 0.2) +
+  theme_bw() +
+  
+  # Add a horizontal dashed line at 0 (No Effect)
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
+  
+  labs(
+    x = "Baseline Serum Lactate (mmol/L)", 
+    y = "Change in 28-Day Mortality Probability ",
+    title = "Heterogeneous Effect of Early Vasopressors by Baseline Lactate",
+    subtitle = "Values below 0 indicate a protective treatment effect (reduced mortality)"
+  )
+
+print(hte_plot)
+```
+
+### More plots
+
+```{r}
+print("Generating Fluid Confounding ECDF Plot...")
+
+ggplot(final_dataset2, aes(x = z_total_fluids, color = factor(early_vasopressor))) +
+  stat_ecdf(linewidth = 1) +
+  theme_bw() +
+  scale_color_discrete(name = "Early Vasopressor", labels = c("No", "Yes")) +
+  labs(
+    title = "Distribution of Pre-Shock IV Fluids by Treatment Group",
+    x = "Total Pre-Shock Fluids (ml)",
+    y = "Cumulative Proportion of Patients"
+  )
+```
+
+### More graphs after redefining Lactate
+
+```{r}
+print("Calculating the Main Thesis Finding: Subgroup ATE by Lactate...")
+
+#  Calculate the mean CATE for each Lactate Severity Bucket
+thesis_results <- final_dataset2 %>%
+  group_by(v_lactate_cat) %>%
+  summarize(
+    ate = mean(cate, na.rm = TRUE),
+    std_error = sd(cate, na.rm = TRUE) / sqrt(n()),
+    patient_count = n(),
+    .groups = "drop"
+  )
+
+print(thesis_results)
+
+#  Generate the Clinical Forest Plot
+ggplot(thesis_results, aes(x = v_lactate_cat, y = ate, color = v_lactate_cat)) +
+  geom_pointrange(aes(ymin = ate - 1.96 * std_error, ymax = ate + 1.96 * std_error), size = 1.2) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red", linewidth = 1) +
+  theme_bw() +
+  labs(
+    title = "Effect of Early Vasopressors by Baseline Lactate Severity",
+    subtitle = "Values above 0 = Drug Increased Mortality. Values below 0 = Drug Reduced Mortality.",
+    x = "Baseline Lactate Phenotype",
+    y = "Average Treatment Effect (ATE)",
+    color = "Lactate Group"
+  ) +
+  theme(legend.position = "none", text = element_text(size = 12))
+
+print("Calculating Subgroup ETT (Doctor Intuition)...")
+
+discussion_ett <- final_dataset2 %>%
+  group_by(v_lactate_cat, early_vasopressor) %>%
+  summarize(
+    mean_effect = mean(cate, na.rm = TRUE),
+    patient_count = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(v_lactate_cat, early_vasopressor)
+
+print("--- ETT DISCUSSION RESULTS ---")
+print(discussion_ett)
+```
+
+```{r}
+#  Density Plot for Pre-Shock Fluids
+ggplot(final_dataset2, aes(x = z_total_fluids, fill = factor(early_vasopressor))) +
+  geom_density(alpha = 0.5, color = "black") +
+  theme_minimal() +
+  scale_fill_discrete(name = "Early Vasopressor", labels = c("No (Control)", "Yes (Treated)")) +
+  labs(
+    title = "Baseline Confounding: Pre-Shock Fluid Volume",
+    x = "Total Pre-Shock Fluids (mL)",
+    y = "Density"
+  ) +
+  # Trimming extreme outliers for a cleaner visual
+  coord_cartesian(xlim = c(0, 6000)) 
+
+# Density Plot for Initial MAP
+ggplot(final_dataset2, aes(x = initial_map, fill = factor(early_vasopressor))) +
+  geom_density(alpha = 0.5, color = "black") +
+  theme_minimal() +
+  scale_fill_discrete(name = "Early Vasopressor", labels = c("No (Control)", "Yes (Treated)")) +
+  labs(
+    title = "Baseline Confounding: Initial Blood Pressure",
+    x = "Initial MAP (mmHg)",
+    y = "Density"
+  )
+```
+
+```{r}
+ggplot(final_dataset2, aes(x = factor(is_male), fill = factor(early_vasopressor))) +
+
+  geom_bar(position = "fill", color = "black", alpha = 0.7) + 
+  theme_minimal() +
+  scale_x_discrete(labels = c("0" = "Female", "1" = "Male")) +
+  scale_fill_discrete(name = "Early Vasopressor", labels = c("No (Control)", "Yes (Treated)")) +
+  labs(
+    title = "Baseline Confounding: Gender Distribution",
+    x = "Gender",
+    y = "Proportion of Patients"
+  )
+```
+
+```{r}
+# Calculate the ATE and standard error for each clinical category
+cat_te <- final_dataset2 %>%
+  filter(!is.na(v_lactate_cat) & v_lactate_cat != "Unknown/NA" & !is.na(cate)) %>%
+  group_by(v_lactate_cat) %>%
+  summarize(
+    ate = mean(cate, na.rm = TRUE),
+    se = sd(cate, na.rm = TRUE) / sqrt(n())
+  )
+
+# Plot the categorical effects with error bars
+ggplot(cat_te, aes(x = v_lactate_cat, y = ate)) +
+  geom_point(size = 4, color = "navy") +
+  # 95% Confidence Intervals
+  geom_errorbar(aes(ymin = ate - 1.96 * se, ymax = ate + 1.96 * se), width = 0.2, color = "navy") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
+  theme_minimal() +
+  labs(
+    title = "Average Treatment Effect by Clinical Lactate Severity",
+    x = "Baseline Lactate Phenotype",
+    y = "Average Treatment Effect (ATE) on 28-Day Mortality"
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 11),
+    panel.grid.major.x = element_blank()
+  )
+```
+
+### Additional Hetero Effects
+
+```{r}
+# Ensure your cohort is a data.table
+library(data.table)
+setDT(final_dataset2)
+
+# Calculate zTE for each Initial MAP value
+map_te <- final_dataset2[!is.na(initial_map) & !is.na(cate), 
+                          list(zte = mean(cate), dev = sd(cate) / sqrt(.N), cnt = .N), 
+                          by = c("initial_map")]
+
+# Plot (filtering out sparse data points with cnt > 10 for stability)
+p_map <- ggplot(map_te[cnt > 10], aes(x = initial_map, y = zte)) +
+  geom_point(size = 2) + 
+  geom_line(linewidth = 1) +
+  geom_ribbon(aes(ymin = zte - 1.96 * dev, ymax = zte + 1.96 * dev), alpha = 0.3) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
+  theme_bw() +
+  labs(
+    title = "Conditional Treatment Effect by Initial MAP",
+    x = "Initial MAP (mmHg)",
+    y = "Estimated Treatment Effect (zTE)"
+  )
+
+print(p_map)
+```
+
+```{r}
+final_dataset2[, fluid_dec := .bincode(z_total_fluids, quantile(z_total_fluids, seq(0, 1, 0.1), na.rm = TRUE), include.lowest = TRUE)]
+
+# Calculate zTE and the mean fluid volume for each decile
+fluid_te <- final_dataset2[!is.na(fluid_dec) & !is.na(cate), 
+                            list(
+                              mean_fluid = mean(z_total_fluids),
+                              zte = mean(cate), 
+                              dev = sd(cate) / sqrt(.N), 
+                              cnt = .N
+                            ), 
+                            by = c("fluid_dec")]
+
+# Plot the fluid heterogeneity
+p_fluids <- ggplot(fluid_te[cnt > 10], aes(x = mean_fluid, y = zte)) +
+  geom_point(size = 2) + 
+  geom_line(linewidth = 1) +
+  geom_ribbon(aes(ymin = zte - 1.96 * dev, ymax = zte + 1.96 * dev), alpha = 0.3) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
+  theme_bw() +
+  labs(
+    title = "Conditional Treatment Effect by Pre-Shock Fluid Volume",
+    x = "Average Pre-Shock Fluids (mL)",
+    y = "Estimated Treatment Effect (zTE)"
+  )+
+  scale_x_continuous(limits = c(100, 3500))
+
+print(p_fluids)
+```
+
+```{r}
+gender_te <- final_dataset2 %>%
+  filter(!is.na(is_male) & !is.na(cate)) %>%
+  group_by(is_male) %>%
+  summarize(
+    zte = mean(cate),
+    dev = sd(cate) / sqrt(n()),
+    cnt = n()
+  )
+
+ggplot(gender_te, aes(x = factor(is_male), y = zte)) +
+  geom_point(size = 4) + 
+  geom_errorbar(aes(ymin = zte - 1.96 * dev, ymax = zte + 1.96 * dev), width = 0.1, linewidth = 1) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
+  theme_bw() +
+  scale_x_discrete(labels = c("0" = "Female", "1" = "Male")) +
+  labs(
+    title = "Conditional Treatment Effect by Gender",
+    x = "Gender",
+    y = "Estimated Treatment Effect (zTE)"
+  )
+```
+
+## Causal Framework and Variable Roles
+
+### 1. Exposure ($X$)
+
+**Variable:** `early_vasopressor`\
+**Role:**\
+This is the primary intervention. In the DAG, this node receives arrows from $Z$ and $V$ and points to the outcome $Y$.
+
+------------------------------------------------------------------------
+
+### 2. Outcome ($Y$)
+
+**Variable:** `mortality_28d`\
+**Role:**\
+This is the terminal node — the biological endpoint we aim to predict.
+
+------------------------------------------------------------------------
+
+### 3. Confounders ($Z$)
+
+These variables create *backdoor paths* because they influence both treatment decisions and survival.\
+Including them in the Propensity Score model (IPW) blocks confounding bias.
+
+**Clinical severity & physiology** - `initial_map` — Immediate circulatory failure\
+- `z_hr`, `z_rr` — Physiologic distress markers\
+- `z_gcs` — Proxy for neurological organ failure\
+- `z_creatinine` — Proxy for renal organ failure\
+- `fluids` **Baseline demographics** - `gender` — Demographic baseline
+
+------------------------------------------------------------------------
+
+### 4. Effect Modifiers ($V$)
+
+These variables are used to estimate the $v$-specific treatment effect (v-TE).\
+Rather than only adjusting for them, we test interaction effects to determine whether treatment effectiveness varies across their values.
+
+-   `v_lactate` — Primary metabolic stress marker
+
+
+
+
+
+# Removed code Causal forest
+
+```{r}
+library(grf)
+
+print("Fitting the Causal Forest...")
+
+X_matrix <- as.matrix(final_dataset2 %>% 
+  select(v_lactate, initial_map, z_gcs, z_creatinine, z_hr, z_rr, anchor_age, z_total_fluids, is_male)) 
+
+
+Y_vector <- as.numeric(final_dataset2$mortality_28d)
+W_vector <- as.numeric(final_dataset2$early_vasopressor)
+
+crf <- causal_forest(
+  X = X_matrix,
+  Y = Y_vector,
+  W = W_vector,
+  num.trees = 2000 
+)
+
+
+final_dataset2$cate <- crf$predictions
+
+
+print("Causal Forest complete! Individualized treatment effects calculated.")
+
+```
