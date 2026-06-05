@@ -12,7 +12,7 @@ knitr::opts_chunk$set(echo = TRUE)
 # Library Used
 
 ```{r}
-Sys.setenv(RICU_DATA_PATH = "D:/Downloads/mimic_data/physionet.org/files/mimiciv")
+Sys.setenv(RICU_DATA_PATH = "C:/Users/em770/Downloads/mimic_data/physionet.org/files/mimiciv")
 library(dplyr)
 library(tidyr)
 library(ricu)
@@ -359,9 +359,10 @@ MCAR TEST for fluids
 
 ```{r, error=TRUE}
 library(naniar)
-
+library(dplyr)
+library(ggplot2)
 # Visualize where the missingness overlaps with other variables
-gg_miss_upset(final_dataset %>% select(z_total_fluids, z_gcs, z_hr, z_gcs, z_rr, z_creatinine))
+gg_miss_upset(final_dataset %>% dplyr::select(z_total_fluids, z_gcs, z_hr, z_gcs, z_rr, z_creatinine))
 
 mcar_result <- mcar_test(final_dataset[sample(nrow(final_dataset)), 
                          c("z_total_fluids", "initial_map",'z_hr', 'z_gcs', 'z_rr', 'z_creatinine')])
@@ -396,7 +397,7 @@ print("Running Active Charting Sanity Check...")
 # 1. Identify the patients who had NA for fluids
 missing_fluid_patients <- final_dataset %>%
   filter(is.na(z_total_fluids)) %>%
-  select(stay_id)
+  dplyr::select(stay_id)
 
 # Check if those same patients had vital signs charted in the chartevents table
 # (Using the baseline_vitals dataset we built earlier)
@@ -441,7 +442,7 @@ final_dataset <- final_dataset %>%
   )
 
 print("Lactate cleaned and categorized!")
-summary(final_dataset %>% select(v_lactate))
+summary(final_dataset %>% dplyr::select(v_lactate))
 ```
 
 ## Final data Inspection
@@ -462,7 +463,7 @@ final_dataset <- final_dataset %>%
   )
 
 print("Vitals cleaned! Ready for Table 1.")
-summary(final_dataset %>% select(z_hr, z_rr))
+summary(final_dataset %>% dplyr::select(z_hr, z_rr))
 ```
 
 Removing NAs
@@ -490,12 +491,12 @@ final_dataset2 <- final_dataset2 %>%
 ## SGMCMC try implementation
 ```{r}
 library(grf)
-
+library(dplyr)
 print("Preparing matrices for SGMCMC and Causal Forest...")
 
 
 X_raw <- as.matrix(final_dataset2 %>% 
-  select(v_lactate, initial_map, z_gcs, z_creatinine, z_hr, z_rr, anchor_age, z_total_fluids, is_male)) 
+  dplyr::select(v_lactate, initial_map, z_gcs, z_creatinine, z_hr, z_rr, anchor_age, z_total_fluids, is_male)) 
 Y_vector <- as.numeric(final_dataset2$mortality_28d)
 W_vector <- as.numeric(final_dataset2$early_vasopressor)
 
@@ -559,6 +560,142 @@ final_dataset2$bayes_ps <- as.vector(bayesian_propensity_scores)
 
 print("Causal Forest complete! Individualized treatment effects calculated.")
 ```
+
+## comparison of MCMC and SGLD
+```{r}
+# Install if necessary: install.packages("MCMCpack")
+library(MCMCpack)
+
+print("Benchmarking estimation techniques on the full cohort...")
+
+# 1. Time your SGMCMC Implementation
+print("Running SGMCMC...")
+sgmcmc_time <- system.time({
+  # Using the exact same parameters from your existing code
+  beta_posterior_sgmcmc <- sgld_logistic(X_sgld, W_vector, 
+                                         iterations = 2000, 
+                                         prior_var = 0.1, 
+                                         step_size = 0.001)
+})
+
+# 2. Time a Standard MCMC Implementation
+print("Running Standard Full-Batch MCMC...")
+mcmc_time <- system.time({
+  # MCMClogit uses a standard Random Walk Metropolis algorithm.
+  # We set the iterations to 2000 to match your SGMCMC loop.
+  # B0 is the prior precision (inverse of variance), so 1/0.1 = 10
+  beta_posterior_mcmc <- MCMClogit(W_vector ~ X_scaled, 
+                                   burnin = 0, mcmc = 2000, 
+                                   b0 = 0, B0 = 10)
+})
+
+# 3. Print the Comparison
+print("--- COMPUTATIONAL RUNTIME COMPARISON ---")
+print(paste("SGMCMC Elapsed Time:", round(sgmcmc_time["elapsed"], 2), "seconds"))
+print(paste("Standard MCMC Elapsed Time:", round(mcmc_time["elapsed"], 2), "seconds"))
+
+# Calculate the speedup multiplier
+speedup <- round(mcmc_time["elapsed"] / sgmcmc_time["elapsed"], 2)
+print(paste("SGMCMC was approximately", speedup, "times faster than standard MCMC."))
+```
+## Logistic Baseline
+```{r}
+print("--- FITTING BASELINE LOGISTIC REGRESSION ---")
+
+# We include an interaction between the treatment and lactate category
+# to give the logit model a "fair chance" at finding the heterogeneity.
+baseline_logit <- glm(mortality_28d ~ early_vasopressor * v_lactate_cat + 
+                        initial_map + z_gcs + z_creatinine + z_hr + z_rr + 
+                        anchor_age + z_total_fluids + is_male, 
+                      data = final_dataset2, 
+                      family = binomial(link = "logit"))
+
+# summary(baseline_logit) # Uncomment to view the raw coefficients
+
+print("Calculating ATE and CATE from Baseline Model via G-computation...")
+
+# 1. Create counterfactual datasets
+data_treated <- final_dataset2 %>% mutate(early_vasopressor = 1)
+data_control <- final_dataset2 %>% mutate(early_vasopressor = 0)
+
+# 2. Predict potential outcomes (probabilities) for every patient under both scenarios
+prob_treated <- predict(baseline_logit, newdata = data_treated, type = "response")
+prob_control <- predict(baseline_logit, newdata = data_control, type = "response")
+
+# 3. Calculate the Individualized Treatment Effect from the Logit model
+final_dataset2$logit_cate <- prob_treated - prob_control
+
+# 4. Overall ATE
+logit_ate <- mean(final_dataset2$logit_cate, na.rm = TRUE)
+print(paste("Logistic Regression Overall ATE:", round(logit_ate * 100, 2), "%"))
+
+# 5. Categorical CATEs (To compare with your thesis_results dataframe)
+logit_thesis_results <- final_dataset2 %>%
+  group_by(v_lactate_cat) %>%
+  summarize(
+    logit_ate = mean(logit_cate, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+print("--- LOGISTIC REGRESSION CATE BY LACTATE ---")
+print(logit_thesis_results)
+```
+
+## Comparisons
+```{r}
+library(ggplot2)
+library(dplyr)
+
+print("Preparing data for comparative Forest Plot...")
+
+# 1. Recalculate GRF means and standard errors directly from final_dataset2
+grf_plot_data <- final_dataset2 %>%
+  filter(!is.na(v_lactate_cat) & v_lactate_cat != "Unknown/NA" & !is.na(cate)) %>%
+  group_by(v_lactate_cat) %>%
+  summarize(
+    ate = mean(cate, na.rm = TRUE),
+    std_error = sd(cate, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  mutate(Model = "SGMCMC-GRF")
+
+# 2. Extract means and standard errors for the Logistic Baseline
+logit_plot_data <- final_dataset2 %>%
+  filter(!is.na(v_lactate_cat) & v_lactate_cat != "Unknown/NA" & !is.na(logit_cate)) %>%
+  group_by(v_lactate_cat) %>%
+  summarize(
+    ate = mean(logit_cate, na.rm = TRUE),
+    std_error = sd(logit_cate, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  mutate(Model = "Baseline Logistic")
+
+# 3. Combine them into one dataframe
+comparison_data <- bind_rows(grf_plot_data, logit_plot_data)
+
+# 4. Generate the Grouped Plot
+comparative_forest_plot <- ggplot(comparison_data, aes(x = v_lactate_cat, y = ate, color = Model)) +
+  geom_pointrange(aes(ymin = ate - 1.96 * std_error, ymax = ate + 1.96 * std_error), 
+                  position = position_dodge(width = 0.5), size = 1) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black", linewidth = 0.8) +
+  theme_bw() +
+  scale_color_manual(values = c("Baseline Logistic" = "#D55E00", "SGMCMC-GRF" = "#0072B2")) +
+  labs(
+    title = "Comparison of Treatment Heterogeneity: Logit vs. GRF",
+    subtitle = "Comparing non-parametric causal forests against standard parametric interactions.",
+    x = "Baseline Lactate Phenotype",
+    y = "Estimated Average Treatment Effect (ATE)",
+    color = "Modeling Approach"
+  ) +
+  theme(
+    text = element_text(size = 12),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "bottom"
+  )
+
+print(comparative_forest_plot)
+```
+
 
 Positivity Plot
 
